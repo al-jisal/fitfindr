@@ -18,7 +18,78 @@ Usage (once implemented):
     print(result["error"])   # None on success
 """
 
+import re
+
 from tools import search_listings, suggest_outfit, create_fit_card
+
+
+# ── query parsing ─────────────────────────────────────────────────────────────
+
+# Multi-letter / word sizes can be matched anywhere in the query without false
+# positives. Single letters (S/M/L) are too ambiguous in prose ("I'm", "a"), so
+# they are only accepted via explicit "size X" phrasing.
+_WORD_SIZES = {
+    "extra small": "XS",
+    "small": "S",
+    "medium": "M",
+    "large": "L",
+    "extra large": "XL",
+    "x-large": "XL",
+}
+
+# "under $30", "below 30", "less than 25", "max 40", "up to 20", "<= 15"
+_PRICE_RE = re.compile(
+    r"(?:under|below|less than|max(?:imum)?|up to|<=?)\s*\$?\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+# Bare "$30" as a fallback when no qualifier word is present.
+_BARE_PRICE_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
+# Explicit "size M", "size XL", "size W30" phrasing.
+_SIZE_PHRASE_RE = re.compile(r"\bsize\s+([a-z0-9/]+)\b", re.IGNORECASE)
+# Standalone multi-letter sizes only.
+_STANDALONE_SIZE_RE = re.compile(r"\b(xxs|xs|xl|xxl)\b", re.IGNORECASE)
+
+
+def _parse_query(query: str) -> dict:
+    """
+    Extract a description, optional size, and optional max_price from a free-text
+    query using regex — no LLM call, so parsing is deterministic and free.
+
+    Returns a dict: {"description": str, "size": str | None, "max_price": float | None}.
+    The description is the query with the recognized size/price phrases removed,
+    so only style keywords are left for search_listings to score against.
+    """
+    max_price = None
+    m = _PRICE_RE.search(query) or _BARE_PRICE_RE.search(query)
+    if m:
+        max_price = float(m.group(1))
+
+    size = None
+    sm = _SIZE_PHRASE_RE.search(query)
+    if sm:
+        size = sm.group(1).upper()
+    else:
+        for word, code in _WORD_SIZES.items():
+            if re.search(rf"\b{re.escape(word)}\b", query, re.IGNORECASE):
+                size = code
+                break
+        if size is None:
+            sm = _STANDALONE_SIZE_RE.search(query)
+            if sm:
+                size = sm.group(1).upper()
+
+    # Strip the matched size/price phrases so the description is just keywords.
+    description = query
+    description = _PRICE_RE.sub(" ", description)
+    description = _BARE_PRICE_RE.sub(" ", description)
+    description = _SIZE_PHRASE_RE.sub(" ", description)
+    for word in _WORD_SIZES:
+        description = re.sub(rf"\b{re.escape(word)}\b", " ", description,
+                             flags=re.IGNORECASE)
+    description = _STANDALONE_SIZE_RE.sub(" ", description)
+    description = re.sub(r"\s+", " ", description).strip()
+
+    return {"description": description, "size": size, "max_price": max_price}
 
 
 # ── session state ─────────────────────────────────────────────────────────────
@@ -92,9 +163,48 @@ def run_agent(query: str, wardrobe: dict) -> dict:
     Before writing code, complete the Planning Loop and State Management sections
     of planning.md — your implementation should match what you described there.
     """
-    # TODO: implement the planning loop
     session = _new_session(query, wardrobe)
-    session["error"] = "Planning loop not yet implemented."
+
+    # Step 1: guard against an empty query before doing any work.
+    if not query or not query.strip():
+        session["error"] = "Please enter what you're looking for."
+        return session
+
+    # Step 2: parse the query into search parameters.
+    session["parsed"] = _parse_query(query)
+    parsed = session["parsed"]
+
+    # Step 3: search the listings. No matches → record the error and stop here;
+    # we never call suggest_outfit with empty input.
+    session["search_results"] = search_listings(
+        parsed["description"],
+        size=parsed["size"],
+        max_price=parsed["max_price"],
+    )
+    if not session["search_results"]:
+        session["error"] = (
+            "No listings matched that search. Try fewer keywords, a larger "
+            "budget, or a different size."
+        )
+        return session
+
+    # Step 4: select the top-ranked listing to build the outfit around.
+    session["selected_item"] = session["search_results"][0]
+
+    # Steps 5-6: the LLM-backed tools. Wrap them so an API failure surfaces as
+    # a session error instead of an unhandled exception bubbling to the UI.
+    try:
+        session["outfit_suggestion"] = suggest_outfit(
+            session["selected_item"], wardrobe
+        )
+        session["fit_card"] = create_fit_card(
+            session["outfit_suggestion"], session["selected_item"]
+        )
+    except Exception as exc:  # network/API/model errors from Groq
+        session["error"] = f"Something went wrong generating styling ideas: {exc}"
+        return session
+
+    # Step 7: success — error stays None.
     return session
 
 
