@@ -20,6 +20,21 @@ from utils.data_loader import get_example_wardrobe, get_empty_wardrobe
 
 # ── query handler ─────────────────────────────────────────────────────────────
 
+def _format_listing(item: dict) -> str:
+    """Format a listing dict into a readable block for the listing panel."""
+    brand = item.get("brand") or "—"
+    return (
+        f"{item['title']}\n"
+        f"\n"
+        f"${item['price']:.2f}  ·  {item['platform']}\n"
+        f"Size: {item['size']}  ·  Condition: {item['condition']}\n"
+        f"Brand: {brand}  ·  Category: {item['category']}\n"
+        f"Style: {', '.join(item['style_tags'])}\n"
+        f"\n"
+        f"{item['description']}"
+    )
+
+
 def handle_query(user_query: str, wardrobe_choice: str) -> tuple[str, str, str]:
     """
     Called by Gradio when the user submits a query.
@@ -43,8 +58,26 @@ def handle_query(user_query: str, wardrobe_choice: str) -> tuple[str, str, str]:
            string and return it along with session["outfit_suggestion"] and
            session["fit_card"].
     """
-    # TODO: implement this function
-    return "Agent not yet implemented.", "", ""
+    # 1. Guard against an empty query.
+    if not user_query or not user_query.strip():
+        return "Please enter what you're looking for.", "", ""
+
+    # 2. Select the wardrobe based on the radio choice.
+    if wardrobe_choice == "Empty wardrobe (new user)":
+        wardrobe = get_empty_wardrobe()
+    else:
+        wardrobe = get_example_wardrobe()
+
+    # 3. Run the agent.
+    session = run_agent(user_query, wardrobe)
+
+    # 4. On error, show it in the first panel and leave the others empty.
+    if session["error"]:
+        return session["error"], "", ""
+
+    # 5. Format the selected listing and return all three panels.
+    listing_text = _format_listing(session["selected_item"])
+    return listing_text, session["outfit_suggestion"], session["fit_card"]
 
 
 # ── interface ─────────────────────────────────────────────────────────────────
